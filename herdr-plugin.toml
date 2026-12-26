@@ -1,6 +1,6 @@
 id = "wisammad.cleanup"
 name = "Cleanup"
-version = "1.0.0"
+version = "1.0.1"
 min_herdr_version = "0.9.0"
 description = "Close an agent and its chat, temporary files and Git worktrees go to the Trash together. Changed your mind? One key brings them back and resumes the chat."
 platforms = ["macos", "linux"]

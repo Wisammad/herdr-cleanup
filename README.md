@@ -66,7 +66,7 @@ If you run chats with their own `CLAUDE_CONFIG_DIR` or `CODEX_HOME`, start Herdr
 
 ## Bringing a session back
 
-Prefix, then `u` brings back the last closed session and opens it in a new tab. Press it again for the one before. It never overwrites anything: if something new is in the old place, it stops and tells you. Clear the old place, or delete that session's folder from the Trash to skip it.
+Prefix, then `u` brings back the last closed session and opens it in a new tab. Press it again for the one before. If it is still busy closing a session, it says so and brings back the last closed one right after. It never overwrites anything: if something new is in the old place, it stops and tells you. Clear the old place, or delete that session's folder from the Trash to skip it.
 
 If the computer stops in the middle of closing a session, only part of it is in the Trash and the key cannot bring it back. Do not delete that folder: move its contents back by hand. The newest file in `~/.local/state/herdr/plugins/wisammad.cleanup/closed` lists where each one belongs; delete that file afterwards.
 

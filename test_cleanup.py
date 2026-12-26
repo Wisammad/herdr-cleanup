@@ -15,9 +15,11 @@ from unittest import mock
 import cleanup
 
 FAKE_HERDR = """#!{python}
-import json, subprocess, sys
+import fcntl, json, subprocess, sys
 from pathlib import Path
 state = Path({state!r})
+lock = open(f"{{state}}.lock", "w")
+fcntl.flock(lock, fcntl.LOCK_EX)
 data = json.loads(state.read_text())
 args = sys.argv[1:]
 data["calls"].append(args)
@@ -306,9 +308,9 @@ class CleanupTest(unittest.TestCase):
         blocker = cleanup.blocker
 
         def check_then_look(tree: cleanup.Worktree, others: list[dict[str, object]],
-                            other_steps: dict[str, list[cleanup.Step]], processes: list[tuple[str, Path]]) -> str:
+                            used: dict[str, set[Path]], processes: list[tuple[str, Path]]) -> str:
             check_then_move([])
-            return blocker(tree, others, other_steps, processes)
+            return blocker(tree, others, used, processes)
 
         with mock.patch.object(cleanup, "move", check_then_move), \
                 mock.patch.object(cleanup, "blocker", check_then_look):
@@ -505,29 +507,117 @@ class CleanupTest(unittest.TestCase):
         self.assertEqual(self.calls("pane", "run"), [["pane", "run", "new", f"claude --resume {CHAT}"]])
 
     def test_restore_waits_for_a_close_that_is_still_running(self) -> None:
+        self.pane("q", OTHER, self.repo)
+        cleanup.close("q")
         self.pane("p", CHAT, self.tree)
         restore = ("import cleanup, pathlib; cleanup.HOME = pathlib.Path(%r); cleanup.restore()" % str(self.home))
-        waiting: list[subprocess.Popen[str]] = []
+        presses: list[subprocess.Popen[str]] = []
+        said: list[str] = []
+        running = cleanup.running
 
-        def press_restore(_: float) -> None:
-            if not waiting:
-                waiting.append(subprocess.Popen([sys.executable, "-c", restore], text=True, stdout=subprocess.PIPE,
-                                                cwd=Path(cleanup.__file__).parent))
-                with self.assertRaises(subprocess.TimeoutExpired):
-                    waiting[0].wait(1)
+        def press_restore_twice() -> list[tuple[str, Path]]:
+            while len(presses) < 2:
+                press = subprocess.Popen([sys.executable, "-uc", restore], text=True, stdout=subprocess.PIPE,
+                                         cwd=Path(cleanup.__file__).parent)
+                presses.append(press)
+                assert press.stdout is not None
+                said.append(press.stdout.readline())
+                self.assertFalse(self.bundles()[1:])
+            return running()
 
-        with mock.patch("time.sleep", press_restore):
+        with mock.patch.object(cleanup, "running", press_restore_twice):
             cleanup.close("p")
-        waiting[0].communicate(timeout=30)
-        self.assertEqual(waiting[0].returncode, 0)
+        for press in presses:
+            press.communicate(timeout=30)
+            self.assertEqual(press.returncode, 0)
+        self.assertIn("Still busy with a session", said[0])
+        self.assertIn("Already on it", said[1])
         self.assertTrue(self.tree.exists())
+        self.assertEqual(len(self.bundles()), 1)
+
+    def test_many_paths_in_one_folder_are_looked_up_once_each(self) -> None:
+        folder = self.home / "a/b/c/d/e/f"
+        command = f"cd {self.repo} && cd {self.home} && ls " + " ".join(f"{folder}/{n}" for n in range(200))
+        with mock.patch("os.lstat", wraps=os.lstat) as lookups:
+            for root in (self.tree, self.home / "another"):
+                self.assertFalse(cleanup.uses(cleanup.Step(str(self.repo), command, "", 0), root))
+        self.assertLess(lookups.call_count, 300)
+
+    def test_a_path_through_a_link_and_back_up_counts_as_used(self) -> None:
+        (self.tree / "deep").mkdir()
+        (self.home / "short").symlink_to(self.tree / "deep")
+        for path, used in (("short/../x", True), ("short/x", True), ("short/../../x", False)):
+            with self.subTest(path=path):
+                self.assertEqual(cleanup.uses(cleanup.Step(str(self.home), f"cat {path}", "", 0), self.tree), used)
 
     def test_a_shared_worktree_is_not_waited_for(self) -> None:
         self.pane("other", OTHER, self.tree)
         self.pane("p", CHAT, self.tree)
         with mock.patch.object(cleanup, "running", return_value=[("zsh", self.tree)]), mock.patch("time.sleep") as sleep:
             cleanup.close("p")
-        self.assertEqual(sleep.call_count, 1)
+        self.assertEqual(sleep.call_count, 0)
+
+    def test_started_by_herdr_it_still_reads_the_other_chats(self) -> None:
+        self.pane("other", OTHER, self.repo, f"make -C {self.tree}")
+        self.pane("p", CHAT, self.tree)
+        done = subprocess.run([sys.executable, cleanup.__file__, "close"], env={**os.environ, "HERDR_PANE_ID": "p"},
+                              capture_output=True, text=True, timeout=60)
+        self.assertEqual((done.returncode, done.stderr), (0, ""))
+        self.assertIn("Kept feature: open session 99999999 used it", done.stdout)
+
+    def test_a_quick_second_press_brings_back_the_one_before(self) -> None:
+        for pane_id, chat in (("q", OTHER), ("p", CHAT)):
+            self.pane(pane_id, chat, self.repo)
+            cleanup.close(pane_id)
+        restore = ("import cleanup, pathlib; cleanup.HOME = pathlib.Path(%r); cleanup.restore()" % str(self.home))
+        presses: list[subprocess.Popen[str]] = []
+        move = cleanup.move
+
+        def press_again_then_move(pairs: list[tuple[Path, Path]]) -> None:
+            press = subprocess.Popen([sys.executable, "-uc", restore], text=True, stdout=subprocess.PIPE,
+                                     cwd=Path(cleanup.__file__).parent)
+            presses.append(press)
+            assert press.stdout is not None
+            self.assertIn("Still busy with a session", press.stdout.readline())
+            move(pairs)
+
+        with mock.patch.object(cleanup, "move", press_again_then_move):
+            cleanup.restore()
+        presses[0].communicate(timeout=30)
+        self.assertEqual(self.bundles(), [])
+
+    def test_a_failure_while_restoring_is_not_taken_for_a_second_press(self) -> None:
+        with mock.patch.object(cleanup, "bring_back", side_effect=BlockingIOError), self.assertRaises(BlockingIOError):
+            cleanup.restore()
+
+    def test_a_program_that_keeps_running_is_checked_ever_less_often(self) -> None:
+        self.pane("p", CHAT, self.tree)
+        clock = [0.0]
+
+        def pass_time(seconds: float) -> None:
+            clock[0] += seconds
+
+        with mock.patch.object(cleanup, "running", return_value=[("server", self.tree)]) as looks, \
+                mock.patch("time.time", lambda: clock[0]), mock.patch("time.sleep", pass_time):
+            cleanup.close("p")
+        self.assertLess(looks.call_count, 25)
+        self.assertTrue(self.tree.exists())
+
+    def test_no_close_can_slip_in_before_a_restore(self) -> None:
+        def try_to_close() -> None:
+            with cleanup.lock_file("closing") as closing, self.assertRaises(BlockingIOError):
+                fcntl.flock(closing, fcntl.LOCK_SH | fcntl.LOCK_NB)
+
+        with mock.patch.object(cleanup, "bring_back", side_effect=try_to_close) as bring_back:
+            cleanup.restore()
+        self.assertEqual(bring_back.call_count, 1)
+
+    def test_nothing_waits_once_the_agent_has_stopped(self) -> None:
+        self.pane("p", CHAT, self.tree)
+        with mock.patch("time.sleep") as sleep:
+            cleanup.close("p")
+        self.assertEqual(sleep.call_count, 0)
+        self.assertFalse(self.tree.exists())
 
     def test_a_tab_that_does_not_open_says_how_to_continue(self) -> None:
         transcript = self.pane("p", CHAT, self.tree)

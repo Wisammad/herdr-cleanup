@@ -4,6 +4,7 @@ from __future__ import annotations
 import fcntl
 import json
 import math
+import multiprocessing
 import os
 import re
 import shlex
@@ -13,11 +14,13 @@ import sys
 import time
 import urllib.parse
 from collections.abc import Iterator
+from concurrent.futures import ProcessPoolExecutor
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass
 from datetime import datetime
 from functools import lru_cache
 from pathlib import Path
+from typing import TextIO
 
 HOME = Path.home()
 MACOS = sys.platform == "darwin"
@@ -118,11 +121,15 @@ def records_dir() -> Path:
     return Path(os.environ["HERDR_PLUGIN_STATE_DIR"]) / "closed"
 
 
-@contextmanager
-def locked(name: str = "lock", kind: int = fcntl.LOCK_EX) -> Iterator[None]:
+def lock_file(name: str) -> TextIO:
     path = Path(os.environ["HERDR_PLUGIN_STATE_DIR"]) / name
     path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("w") as file:
+    return path.open("w")
+
+
+@contextmanager
+def locked(name: str = "lock", kind: int = fcntl.LOCK_EX) -> Iterator[None]:
+    with lock_file(name) as file:
         fcntl.flock(file, kind)
         yield
 
@@ -300,12 +307,29 @@ def session_worktrees(paths: list[Path]) -> dict[Path, Worktree]:
 
 
 @lru_cache(maxsize=None)
-def real_path(cwd: str, path: str) -> str:
-    joined = os.path.join(cwd, expand(path))
-    try:
-        return os.path.realpath(joined)
-    except ValueError:
-        return joined
+def enter(folder: str, name: str) -> str:
+    path = os.path.join(folder, name)
+    return os.path.realpath(path) if os.path.islink(path) else path
+
+
+def real_path(path: str) -> str:
+    real = "/"
+    for name in path.split("/"):
+        if name == "..":
+            real = os.path.dirname(real)
+        elif name not in ("", "."):
+            real = enter(real, name)
+    return real
+
+
+@lru_cache(maxsize=None)
+def reached(cwd: str, command: str, path: str) -> tuple[list[str], set[str], set[str]]:
+    folders = list(dict.fromkeys(real_path(str(folder)) for folder in visited(cwd, command)))
+    words = {path, *BETWEEN_PATHS.split(f"{command}\n{path}".replace("\\ ", " "))}
+    paths = set(folders)
+    for word in map(expand, (word for word in words if "/" in word)):
+        paths.update(real_path(os.path.join(folder, word)) for folder in (folders[:1] if word.startswith("/") else folders))
+    return folders, words, paths
 
 
 def uses(step: Step, root: Path) -> bool:
@@ -313,15 +337,29 @@ def uses(step: Step, root: Path) -> bool:
     if root.is_relative_to(HOME.resolve()):
         names.update(f"{home}/{root.relative_to(HOME.resolve())}" for home in ("~", "$HOME", "${HOME}", HOME))
     if step.cwd:
-        if Path(step.cwd).resolve().is_relative_to(root):
-            return True
-        names.add(os.path.relpath(root, Path(step.cwd).resolve()))
+        names.add(os.path.relpath(root, real_path(step.cwd)))
     said = f"{step.command}\n{step.path}".replace("\\ ", " ")
-    if any(re.search(rf"(?<![\w-]){re.escape(name)}(?![\w.-])", said) for name in names):
+    if any(name in said and re.search(rf"(?<![\w-]){re.escape(name)}(?![\w.-])", said) for name in names):
         return True
-    paths = {step.path, *BETWEEN_PATHS.split(said)}
-    return any(Path(real_path(str(folder), path)).is_relative_to(root) for folder in visited(step.cwd, step.command)
-               for path in (".", *paths) if path == "." or "/" in path or path in root.parts)
+    folders, words, paths = reached(step.cwd, step.command, step.path)
+    named = {real_path(os.path.join(folder, word)) for word in words.intersection(root.parts) for folder in folders}
+    return any(f"{path}/".startswith(f"{root}/") for path in paths | named)
+
+
+def used_roots(transcript: Path, roots: list[Path]) -> set[Path]:
+    done = steps(transcript)
+    return {root for root in roots if any(uses(step, root) for step in done)}
+
+
+def used_by_others(others: list[dict[str, object]], roots: list[Path]) -> dict[str, set[Path]]:
+    if not roots:
+        return {}
+    chats = {chat_id(session): transcript for session in (obj(other.get("agent_session")) for other in others)
+             if (transcript := storage(session)[1])}
+    if not chats:
+        return {}
+    with ProcessPoolExecutor(min(len(chats), os.cpu_count() or 1), multiprocessing.get_context("spawn")) as pool:
+        return dict(zip(chats, pool.map(used_roots, chats.values(), [roots] * len(chats))))
 
 
 def running() -> list[tuple[str, Path]]:
@@ -356,14 +394,14 @@ def repositories(root: Path) -> Iterator[Path]:
         folders[:] = [name for name in folders if name != ".git"]
 
 
-def in_use(root: Path, others: list[dict[str, object]], other_steps: dict[str, list[Step]],
+def in_use(root: Path, others: list[dict[str, object]], used: dict[str, set[Path]],
            processes: list[tuple[str, Path]]) -> str:
     for pane in others:
         for key in ("cwd", "foreground_cwd"):
             if text(pane.get(key)) and Path(text(pane.get(key))).resolve().is_relative_to(root):
                 return f"pane {text(pane.get('pane_id'))} is in it"
-    for session_id, done in other_steps.items():
-        if any(uses(step, root) for step in done):
+    for session_id, roots in used.items():
+        if root in roots:
             return f"open session {session_id[:8]} used it"
     for name, cwd in processes:
         if cwd.is_relative_to(root):
@@ -381,7 +419,7 @@ def worktree_outside(folder: Path, gone: list[Path]) -> Path | None:
     return None
 
 
-def blocker(tree: Worktree, others: list[dict[str, object]], other_steps: dict[str, list[Step]],
+def blocker(tree: Worktree, others: list[dict[str, object]], used: dict[str, set[Path]],
             processes: list[tuple[str, Path]]) -> str:
     root = Path(tree.root)
     trees = linked(Path(tree.git_dir))
@@ -397,7 +435,7 @@ def blocker(tree: Worktree, others: list[dict[str, object]], other_steps: dict[s
     repository = next((folder for folder in repositories(root) if folder not in trees), None)
     if repository:
         return f"another repository is inside it, at {repository.relative_to(root)}"
-    return in_use(root, others, other_steps, processes)
+    return in_use(root, others, used, processes)
 
 
 def move(pairs: list[tuple[Path, Path]]) -> None:
@@ -533,10 +571,12 @@ def close(pane_id: str) -> None:
     others = open_panes()
     leaving = [root for root in (*trees, *(f.resolve() for f in files)) if not in_use(root, others, {}, [])]
     deadline = time.time() + 30
-    time.sleep(2)
-    while time.time() < deadline and (
-            alive(agent) or any(cwd.is_relative_to(root) for _, cwd in running() for root in leaving)):
-        time.sleep(2)
+    while time.time() < deadline and alive(agent):
+        time.sleep(0.05)
+    pause = 0.05
+    while time.time() < deadline and any(cwd.is_relative_to(root) for _, cwd in running() for root in leaving):
+        time.sleep(pause)
+        pause = min(2 * pause, 2)
     if alive(agent):
         raise RuntimeError("the agent did not stop, nothing was moved")
     with locked():
@@ -547,19 +587,15 @@ def close(pane_id: str) -> None:
             raise RuntimeError("the agent deleted its own chat, nothing was moved")
         files = [f for f in files if os.path.lexists(f)]
         trees = {root: tree for root, tree in trees.items() if root.is_dir()}
-        other_steps: dict[str, list[Step]] = {}
-        for other in others if trees or any(f.is_dir() for f in files) else []:
-            other_transcript = storage(obj(other.get("agent_session")))[1]
-            if other_transcript:
-                other_steps[chat_id(obj(other.get("agent_session")))] = steps(other_transcript)
+        used = used_by_others(others, [*trees, *(f.resolve() for f in files if f.is_dir())])
         processes = running()
-        kept = {root: reason for root, tree in trees.items() if (reason := blocker(tree, others, other_steps, processes))}
+        kept = {root: reason for root, tree in trees.items() if (reason := blocker(tree, others, used, processes))}
         for root in trees:
             inner = next((k for k in kept if k != root and k.is_relative_to(root)), None)
             if inner and root not in kept:
                 kept[root] = f"{inner.name} is inside it"
         kept.update({f: "it is on another disk than the Trash" for f in files if os.lstat(f).st_dev != device})
-        kept.update({f: reason for f in files if f.is_dir() and (reason := in_use(f.resolve(), others, other_steps, processes))})
+        kept.update({f: reason for f in files if f.is_dir() and (reason := in_use(f.resolve(), others, used, processes))})
         gone = [root for root in trees if root not in kept
                 and any(tree.asked and o not in kept and root.is_relative_to(o) for o, tree in trees.items())]
         kept.update({root: "the worktree around it stays" for root in trees if root not in gone and root not in kept})
@@ -577,8 +613,27 @@ def close(pane_id: str) -> None:
     notify("Moved to the Trash", body)
 
 
-@locked("closing")
+def is_taken(file: TextIO) -> bool:
+    try:
+        fcntl.flock(file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return False
+    except BlockingIOError:
+        return True
+
+
 def restore() -> None:
+    with lock_file("closing") as closing, lock_file("waiting") as waiting:
+        if is_taken(closing):
+            if is_taken(waiting):
+                notify("Already on it", "this press was skipped, press again once the last closed session is back")
+                return
+            notify("Still busy with a session", "the last closed one comes back right after, no need to press again")
+            fcntl.flock(closing, fcntl.LOCK_EX)
+            fcntl.flock(waiting, fcntl.LOCK_UN)
+        bring_back()
+
+
+def bring_back() -> None:
     with locked():
         check_trash()
         forget_emptied()
